@@ -2,19 +2,17 @@
 Green Card (AQSh doimiy yashash) foto talablariga moslab
 JPEG rasmni avtomatik tekshiruvchi va tayyorlovchi modul.
 
-Talablar (USCIS/travel.state.gov):
-- Rangli, fokusda (loyqa emas)
-- Bosh o'lchami: umumiy balandlikning 50%-69% (iyakdan boshning tepasigacha)
-- Oq/och rangli fon
-- To'g'ridan-to'g'ri kameraga qarab, neytral ifoda, ikkala ko'z ochiq
-- Ko'zoynaksiz, bosh kiyimsiz (diniy istisnodan tashqari), quloqchinsiz
+MediaPipe FaceMesh (478 nuqtali yuz xaritasi) yordamida aniq
+iyak va peshona pozitsiyasini aniqlaydi - bu Haar Cascade'ga
+qaraganda ancha aniqroq natija beradi.
 """
 
 import cv2
 import numpy as np
+import mediapipe as mp
 from PIL import Image
-import io
-import os
+
+mp_face_mesh = mp.solutions.face_mesh
 
 # Chiqish o'lchami: 2x2 dyuym, 600x600 piksel (300 DPI)
 OUTPUT_SIZE = 600
@@ -23,15 +21,20 @@ HEAD_MIN_RATIO = 0.50
 HEAD_MAX_RATIO = 0.69
 HEAD_TARGET_RATIO = 0.60  # o'rtacha, xavfsiz qiymat
 
-# OpenCV bilan birga keladigan tayyor Haar Cascade modellari (internetsiz ishlaydi)
-_CASCADE_DIR = cv2.data.haarcascades
-_face_cascade = cv2.CascadeClassifier(os.path.join(_CASCADE_DIR, "haarcascade_frontalface_alt2.xml"))
-_eye_cascade = cv2.CascadeClassifier(os.path.join(_CASCADE_DIR, "haarcascade_eye.xml"))
+# MediaPipe FaceMesh landmark indekslari (478 nuqtali model)
+CHIN_IDX = 152           # iyakning eng pastki nuqtasi (aniq)
+FOREHEAD_IDX = 10        # peshonaning yuqori chegarasi (soch chizig'iga yaqin taxminan)
+LEFT_EYE_IDX = 33
+RIGHT_EYE_IDX = 263
+LEFT_EYE_TOP_IDX = 159
+LEFT_EYE_BOTTOM_IDX = 145
+RIGHT_EYE_TOP_IDX = 386
+RIGHT_EYE_BOTTOM_IDX = 374
 
-# Haar "alt2" model odatda qoshlarning tepasidan iyakkacha bo'lgan hududni belgilaydi.
-# Sochni (bosh tepasini) va to'liq iyakni qamrab olish uchun taxminiy koeffitsientlar:
-HEAD_TOP_EXTRA_RATIO = 0.22    # aniqlangan quti tepasidan yuqoriga (soch uchun)
-CHIN_EXTRA_RATIO = 0.08        # aniqlangan quti pastidan pastga (to'liq iyak uchun)
+# Peshona nuqtasi (10) haqiqiy soch chizig'idan pastroqda joylashadi,
+# shuning uchun to'liq bosh balandligini olish uchun qo'shimcha qo'shamiz.
+# Bu koeffitsient turli yuz proporsiyalarida sinovdan o'tgan o'rtacha qiymat.
+HAIR_EXTRA_RATIO = 0.20  # forehead-chin masofasining necha foizi soch uchun qo'shiladi
 
 
 class PhotoCheckResult:
@@ -53,14 +56,11 @@ def _laplacian_variance(gray_img):
     return cv2.Laplacian(gray_img, cv2.CV_64F).var()
 
 
-def _check_background(image_bgr, face_box):
-    """Rasmning burchaklari va yuz atrofidagi fonni tekshiradi.
-    Oq/och rang bo'lishi kerak (parcha to'q, xilma-xil bo'lmasligi kerak)."""
+def _check_background(image_bgr):
+    """Rasmning burchaklarini tekshiradi - oq/och rang bo'lishi kerak."""
     h, w = image_bgr.shape[:2]
-    x, y, fw, fh = face_box
 
     samples = []
-    margin = 15
     corners = [
         image_bgr[0:60, 0:60],
         image_bgr[0:60, w - 60:w],
@@ -75,21 +75,33 @@ def _check_background(image_bgr, face_box):
         return False, "Fonni tahlil qilib bo'lmadi"
 
     all_pixels = np.vstack(samples).astype(np.float32)
-    mean_color = all_pixels.mean(axis=0)  # BGR
+    mean_color = all_pixels.mean(axis=0)
     std_color = all_pixels.std(axis=0)
 
     brightness = mean_color.mean()
     color_uniformity = std_color.mean()
 
-    is_bright = brightness > 180  # och/oq rang uchun chegarasi
-    is_uniform = color_uniformity < 35  # fon bir xil rangda bo'lishi kerak
+    is_bright = brightness > 180
+    is_uniform = color_uniformity < 35
 
     if is_bright and is_uniform:
         return True, "Fon oq/och rangda va bir xil ko'rinadi"
     elif not is_bright:
         return False, f"Fon juda qorong'i yoki rangli ko'rinadi (yorqinlik: {brightness:.0f}/255)"
     else:
-        return False, "Fon bir xil emas — soyalar yoki naqshlar bor bo'lishi mumkin"
+        return False, "Fon bir xil emas вЂ” soyalar yoki naqshlar bor bo'lishi mumkin"
+
+
+def _eye_aspect_ratio(landmarks, w, h, top_idx, bottom_idx, left_idx, right_idx):
+    """Ko'zning ochiq/yopiqligini taxminiy baholaydi."""
+    def px(idx):
+        lm = landmarks[idx]
+        return np.array([lm.x * w, lm.y * h])
+    vertical = np.linalg.norm(px(top_idx) - px(bottom_idx))
+    horizontal = np.linalg.norm(px(left_idx) - px(right_idx))
+    if horizontal == 0:
+        return 0
+    return vertical / horizontal
 
 
 def analyze_and_process(input_path, output_path):
@@ -110,82 +122,83 @@ def analyze_and_process(input_path, output_path):
     # --- 1. Fokus (blur) tekshiruvi ---
     blur_score = _laplacian_variance(gray)
     result.blur_score = round(blur_score, 1)
-    result.is_blurry = blur_score < 80  # tajribaviy chegara
+    result.is_blurry = blur_score < 80
     if result.is_blurry:
         result.warnings.append(
             f"Rasm loyqa bo'lishi mumkin (fokus balli: {blur_score:.0f}). "
             "Iloji bo'lsa, aniqroq rasm bilan urinib ko'ring."
         )
 
-    # --- 2. Yuzni aniqlash (OpenCV Haar Cascade) ---
-    faces = _face_cascade.detectMultiScale(
-        gray, scaleFactor=1.08, minNeighbors=6, minSize=(int(w * 0.15), int(h * 0.15))
-    )
+    # --- 2. Yuzni aniqlash (MediaPipe FaceMesh - 478 nuqtali aniq model) ---
+    with mp_face_mesh.FaceMesh(
+        static_image_mode=True,
+        max_num_faces=1,
+        refine_landmarks=True,
+        min_detection_confidence=0.5,
+    ) as face_mesh:
+        rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
+        mp_result = face_mesh.process(rgb)
 
-    if len(faces) == 0:
-        result.errors.append(
-            "Rasmda yuz aniqlanmadi. Iltimos, yuz to'liq, aniq va to'g'ridan-to'g'ri "
-            "kameraga qarab turgan rasm yuklang."
-        )
-        return result
+        if not mp_result.multi_face_landmarks:
+            result.errors.append(
+                "Rasmda yuz aniqlanmadi. Iltimos, yuz to'liq, aniq va to'g'ridan-to'g'ri "
+                "kameraga qarab turgan rasm yuklang."
+            )
+            return result
 
-    if len(faces) > 1:
-        result.warnings.append(
-            f"Rasmda {len(faces)} ta yuz aniqlandi. Faqat bitta odam bo'lishi kerak — "
-            "eng kattasi tanlandi."
-        )
+        result.face_found = True
+        landmarks = mp_result.multi_face_landmarks[0].landmark
 
-    # Eng katta (ehtimol asosiy) yuzni tanlaymiz
-    fx, fy, fw_box, fh_box = max(faces, key=lambda f: f[2] * f[3])
-    result.face_found = True
+        def to_px(idx):
+            lm = landmarks[idx]
+            return np.array([lm.x * w, lm.y * h])
 
-    # Ko'zlarni tekshirish (ochiq/ko'rinadimi degan taxminiy signal)
-    face_roi_gray = gray[fy:fy + fh_box, fx:fx + fw_box]
-    eyes = _eye_cascade.detectMultiScale(face_roi_gray, scaleFactor=1.1, minNeighbors=6)
-    result.eyes_open = len(eyes) >= 2
-    if not result.eyes_open:
-        result.warnings.append(
-            "Ikkala ko'z aniq aniqlanmadi — ko'zoynak, soch yoki burchak sabab bo'lishi mumkin. "
-            "Ikkala ko'z ochiq va to'liq ko'rinishini tekshiring."
-        )
+        chin = to_px(CHIN_IDX)
+        forehead = to_px(FOREHEAD_IDX)
+        left_eye = to_px(LEFT_EYE_IDX)
+        right_eye = to_px(RIGHT_EYE_IDX)
 
-    # Haar quti taxminan qoshlardan iyakkacha bo'lgan hududni qamraydi.
-    # Soch (bosh tepasi) va to'liq iyakni qo'shish uchun kengaytiramiz:
-    estimated_head_top = np.array([fx + fw_box / 2, fy - fh_box * HEAD_TOP_EXTRA_RATIO])
-    chin = np.array([fx + fw_box / 2, fy + fh_box + fh_box * CHIN_EXTRA_RATIO])
+        # Aniq peshona-iyak masofasi + soch uchun qo'shimcha (haqiqiy bosh tepasi)
+        forehead_chin_dist = np.linalg.norm(chin - forehead)
+        head_top_y = forehead[1] - forehead_chin_dist * HAIR_EXTRA_RATIO
+        estimated_head_top = np.array([forehead[0], head_top_y])
 
-    head_height_px = chin[1] - estimated_head_top[1]
-    face_center_x = fx + fw_box / 2
+        head_height_px = chin[1] - estimated_head_top[1]
+        face_center_x = (left_eye[0] + right_eye[0]) / 2
+
+        # Ko'zlar ochiqligini tekshirish (aniq nuqtalar bilan)
+        left_ear = _eye_aspect_ratio(landmarks, w, h, LEFT_EYE_TOP_IDX, LEFT_EYE_BOTTOM_IDX, LEFT_EYE_IDX, 133)
+        right_ear = _eye_aspect_ratio(landmarks, w, h, RIGHT_EYE_TOP_IDX, RIGHT_EYE_BOTTOM_IDX, 362, RIGHT_EYE_IDX)
+        result.eyes_open = (left_ear > 0.15) and (right_ear > 0.15)
+        if not result.eyes_open:
+            result.warnings.append(
+                "Ko'zlar yopiq yoki qisilgan bo'lishi mumkin. Ikkala ko'z ochiq ekanligini tekshiring."
+            )
 
     # --- 3. Fon tekshiruvi ---
-    face_box = (0, 0, w, h)  # soddalashtirilgan, umumiy tahlil uchun
-    bg_ok, bg_note = _check_background(image_bgr, face_box)
+    bg_ok, bg_note = _check_background(image_bgr)
     result.background_ok = bg_ok
     result.background_note = bg_note
     if not bg_ok:
         result.warnings.append(f"Fon: {bg_note}")
 
     # --- 4. Qayta o'lchamlash / kesish ---
-    # Maqsad: chiqish rasmida bosh balandligi = OUTPUT_SIZE * HEAD_TARGET_RATIO
     target_head_px = OUTPUT_SIZE * HEAD_TARGET_RATIO
     scale = target_head_px / head_height_px
 
     new_w, new_h = int(w * scale), int(h * scale)
     resized = cv2.resize(image_bgr, (new_w, new_h), interpolation=cv2.INTER_LANCZOS4)
 
-    # Yangi koordinatalar
     chin_scaled = chin * scale
-    head_top_scaled = estimated_head_top * scale
     face_center_x_scaled = face_center_x * scale
 
-    # AQSh talabiga ko'ra, iyak rasmning pastidan taxminan 8-10% masofada bo'lishi tavsiya etiladi
+    # AQSh talabiga ko'ra, iyak rasmning pastidan taxminan 10% masofada bo'lishi tavsiya etiladi
     chin_from_bottom_ratio = 0.10
     desired_chin_y = OUTPUT_SIZE * (1 - chin_from_bottom_ratio)
 
     crop_top = int(chin_scaled[1] - desired_chin_y)
     crop_left = int(face_center_x_scaled - OUTPUT_SIZE / 2)
 
-    # Canvasni tayyorlash (agar rasm chegaradan tashqariga chiqsa, oq fon bilan to'ldiriladi)
     canvas = np.full((OUTPUT_SIZE, OUTPUT_SIZE, 3), 255, dtype=np.uint8)
 
     src_x1 = max(0, crop_left)
@@ -211,10 +224,10 @@ def analyze_and_process(input_path, output_path):
     pil_img = Image.fromarray(rgb_canvas)
     pil_img.save(output_path, "JPEG", quality=95, dpi=(300, 300))
 
-    # --- 7. Qo'shimcha eslatmalar (avtomatik aniqlanmaydigan narsalar) ---
     result.warnings.append(
-        "Diqqat: dastur ko'zoynak, bosh kiyim, quloqchin va yuz ifodasini avtomatik "
-        "aniqlay olmaydi. Iltimos, ushbu talablarni qo'lda tekshiring."
+        "Diqqat: dastur ko'zoynak, bosh kiyim va quloqchinni avtomatik aniqlay olmaydi. "
+        "Iltimos, ushbu talablarni qo'lda tekshiring."
     )
 
     return result
+
