@@ -24,11 +24,11 @@ jobs:
 
       - name: EXE yaratish (oddiy)
         run: |
-          pyinstaller --onefile --windowed --name GreenCardFoto main.py
+          pyinstaller --onefile --windowed --name GreenCardFoto --collect-data cv2 main.py
 
       - name: EXE yaratish (konsol bilan, xatolarni ko'rish uchun)
         run: |
-          pyinstaller --onefile --name GreenCardFoto-debug main.py
+          pyinstaller --onefile --name GreenCardFoto-debug --collect-data cv2 main.py
 
       - name: Tayyor EXE ni yuklash uchun saqlash
         uses: actions/upload-artifact@v4
