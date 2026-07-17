@@ -22,12 +22,18 @@ jobs:
         run: |
           pip install -r requirements.txt
 
-      - name: EXE yaratish
+      - name: EXE yaratish (oddiy)
         run: |
           pyinstaller --onefile --windowed --name GreenCardFoto main.py
+
+      - name: EXE yaratish (konsol bilan, xatolarni ko'rish uchun)
+        run: |
+          pyinstaller --onefile --name GreenCardFoto-debug main.py
 
       - name: Tayyor EXE ni yuklash uchun saqlash
         uses: actions/upload-artifact@v4
         with:
           name: GreenCardFoto-exe
-          path: dist/GreenCardFoto.exe
+          path: |
+            dist/GreenCardFoto.exe
+            dist/GreenCardFoto-debug.exe
