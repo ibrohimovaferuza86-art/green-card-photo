@@ -1,0 +1,33 @@
+name: EXE yaratish
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Kodni yuklab olish
+        uses: actions/checkout@v4
+
+      - name: Python o'rnatish
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Kutubxonalarni o'rnatish
+        run: |
+          pip install -r requirements.txt
+
+      - name: EXE yaratish
+        run: |
+          pyinstaller --onefile --windowed --name GreenCardFoto main.py
+
+      - name: Tayyor EXE ni yuklash uchun saqlash
+        uses: actions/upload-artifact@v4
+        with:
+          name: GreenCardFoto-exe
+          path: dist/GreenCardFoto.exe
